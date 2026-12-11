@@ -9,6 +9,7 @@ Built for [Claude Desktop](https://claude.ai), [Claude Code](https://claude.com/
 - **Multi-account** — manage multiple email accounts from different providers
 - **Read, search, list** — full IMAP support with folder browsing
 - **Send emails** — plain text, HTML, or both (multipart/alternative)
+- **Natural replies**: the line above the quoted mail can be in any language, with the date in your time zone
 - **Attachments** — send via file path or base64-encoded inline data
 - **Download attachments** — extract attachments from received emails as base64
 - **Calendar invites** — send proper ICS invitations with Accept/Decline buttons
@@ -97,6 +98,8 @@ Or if running from source:
       "send_as": "alias@company.com",
       "display_name": "Jane Doe",
       "description": "Primary work mailbox",
+      "timezone": "America/New_York",
+      "generate_html": true,
       "password": "app-password",
       "provider": "outlook"
     },
@@ -120,7 +123,7 @@ Or if running from source:
 }
 ```
 
-Config is reloaded on each tool call, so changes to `accounts.json` such as rotating `send_code` take effect without restarting the MCP server.
+Save `accounts.json` as UTF-8. Config is reloaded on each tool call, so changes to `accounts.json` such as rotating `send_code` take effect without restarting the MCP server.
 
 ### Fields
 
@@ -132,6 +135,9 @@ Config is reloaded on each tool call, so changes to `accounts.json` such as rota
 | `send_as` | No | Alias address to use as the `From` address, SMTP envelope sender, and Message-ID domain. Defaults to `address`. The alias must be authorized by your email provider. |
 | `display_name` / `from_name` | No | Friendly sender name used in the `From` header, e.g. `Jane Doe <alias@example.com>` |
 | `description` | No | Human-readable label shown by the `list_accounts` action to help clients choose the right mailbox |
+| `quote_line` | No | Default for the line above a quoted mail, see [Replies and forwards](#replies-and-forwards) |
+| `timezone` | No | Time zone for dates in quote lines, as an IANA name such as `Europe/Berlin`. Default: the computer's local time, which is also used when the name is unknown. Windows may need `pip install tzdata` for names to work. |
+| `generate_html` | No | `true` (default): mails without `body_html` also get an HTML part made from the plain text. `false`: they go out as plain text only. A `body_html` you pass is sent either way. |
 | `password` | Yes | Password or app-specific password |
 | `provider` | No | Preset: `gmail`, `outlook`, `purelymail`, `domainfactory` |
 | `imap_host` | No | Custom IMAP server (overrides provider default) |
@@ -153,6 +159,9 @@ SMTP_SECURITY=ssl
 SEND_AS=alias@example.com
 EMAIL_DISPLAY_NAME="Jane Doe"
 EMAIL_DESCRIPTION="Primary mailbox"
+EMAIL_QUOTE_LINE="{date} {time}, {name}:"
+EMAIL_TIMEZONE=Europe/Berlin
+EMAIL_GENERATE_HTML=true
 SEND_CODE=optional
 ```
 
@@ -247,6 +256,20 @@ Pass raw ICS content via `calendar_ics`. The email is structured as `multipart/a
 ```
 calendar_ics: "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n..."
 ```
+
+### Replies and forwards
+
+`reply` and `reply_all` take an optional `quote_line`: the line above the quoted mail, in any language. The caller writes it in the language of the mail:
+
+```json
+"quote_line": "Am 10.12.2026 um {time} schrieb {name} <{email}>:"
+```
+
+Placeholders: `{name}`, `{email}`, `{date}` (`2026-12-10`) and `{time}` (`10:03`). `{name}` is the address when the sender has no name. Any other text in braces stays as it is.
+
+Without `quote_line`, the account's `quote_line` setting is used. Without that, or when the line needs a date that cannot be read, it is a line without words: `John Doe <john@example.com>, 2026-12-10 10:03:`
+
+`forward` takes an optional `forward_header` in the same way, which may have several lines. Placeholders: `{from_name}`, `{from_email}`, `{date}`, `{time}`, `{subject}` and `{to}`. Lines whose values are all missing are left out. The default is the usual From, Date, Subject and To block in English.
 
 ### Send confirmation gate
 

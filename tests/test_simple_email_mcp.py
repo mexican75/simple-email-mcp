@@ -134,7 +134,8 @@ class ReplyAllTests(unittest.TestCase):
 
     def test_reply_accepts_outlook_unquoted_last_first_display_name(self):
         mod = load_module()
-        original = email.message_from_string(
+        # Raw bytes, as Outlook sends them. as_bytes() would put the address inside an encoded word.
+        original = (
             "\n".join(
                 [
                     "From: Müller, Lena <lena.mueller@example.com>",
@@ -145,11 +146,11 @@ class ReplyAllTests(unittest.TestCase):
                     "Original body",
                 ]
             )
-        )
+        ).encode("utf-8")
 
         class FakeConn:
             def uid(self, command, uid, query):
-                return "OK", [(b"1 (RFC822 {0})", original.as_bytes())]
+                return "OK", [(b"1 (RFC822 {0})", original)]
 
         @contextlib.contextmanager
         def fake_imap_session(acct, folder=None, readonly=True):
@@ -221,7 +222,7 @@ class RecipientEnvelopeTests(unittest.TestCase):
                 "Body",
             )
 
-        self.assertEqual(result, {"error": "No valid recipient address found in 'to'."})
+        self.assertEqual(result, {"error": "Cannot read an address in 'to': not an address. Nothing was sent."})
         smtp_send.assert_not_called()
 
 
@@ -471,6 +472,119 @@ class InlineAttachmentDetectionTests(unittest.TestCase):
         attachments = mod._list_attachments(message)
         self.assertEqual(len(attachments), 1)
         self.assertEqual(attachments[0]["filename"], "notes.txt")
+
+
+class HtmlBodyFallbackTests(unittest.TestCase):
+    PLACEHOLDER = "Your email client does not support HTML messages, please use another one."
+
+    def read_message(self, mod, message):
+        class FakeConn:
+            def uid(self, command, uid, query):
+                return "OK", [(b"1 (RFC822 {0})", message.as_bytes())]
+
+            def logout(self):
+                return "BYE", [b"logged out"]
+
+        @contextlib.contextmanager
+        def fake_imap_session(acct, folder=None, readonly=True):
+            yield FakeConn()
+
+        with mock.patch.dict(mod._accounts, {"default": {"address": "me@example.com"}}, clear=True), \
+             mock.patch.object(mod, "_refresh_runtime_config"), \
+             mock.patch.object(mod, "_imap_session", fake_imap_session):
+            return json.loads(asyncio.run(mod._do_read(account=None, uid="1", folder="INBOX")))
+
+    def alternative_message(self, plain, html):
+        return email.message_from_string(
+            "\n".join(
+                [
+                    "From: sender@example.com",
+                    "To: me@example.com",
+                    "Subject: Sample",
+                    "MIME-Version: 1.0",
+                    'Content-Type: multipart/alternative; boundary="boundary"',
+                    "",
+                    "--boundary",
+                    'Content-Type: text/plain; charset="utf-8"',
+                    "",
+                    plain,
+                    "--boundary",
+                    'Content-Type: text/html; charset="utf-8"',
+                    "",
+                    html,
+                    "--boundary--",
+                ]
+            )
+        )
+
+    def test_read_returns_html_text_and_links_when_plain_part_is_a_placeholder(self):
+        mod = load_module()
+        html = (
+            "<html><head><title>x</title><style>p {color: red}</style></head>"
+            "<p>Hello <strong>World</strong></p><p>Sample text: caf&eacute;, na&iuml;ve&nbsp;words.</p>"
+            '<p>Confirm: <a href="https://example.com/confirm?id=1&amp;token=abc">click here</a></p>'
+            '<p><a href="https://example.com/cancel">https://example.com/cancel</a></p>'
+            '<p><a href="#top">back to top</a></p></html>'
+        )
+        result = self.read_message(mod, self.alternative_message(self.PLACEHOLDER, html))
+
+        self.assertNotIn("does not support", result["body"])
+        self.assertNotIn("<p>", result["body"])
+        self.assertNotIn("color: red", result["body"])
+        self.assertIn("Hello World", result["body"])
+        self.assertIn("Sample text: café, naïve words.", result["body"])
+        self.assertIn("Confirm: click here (https://example.com/confirm?id=1&token=abc)", result["body"])
+        self.assertTrue(result["has_html"])
+        self.assertEqual(result["html_length"], len(html))
+        self.assertTrue(result["body_from_html"])
+        self.assertEqual(
+            result["links"],
+            [
+                {"text": "click here", "url": "https://example.com/confirm?id=1&token=abc"},
+                {"url": "https://example.com/cancel"},
+            ],
+        )
+
+    def test_read_falls_back_to_html_when_plain_part_is_missing_and_decodes_charset(self):
+        mod = load_module()
+        message = email.message_from_bytes(
+            b"From: sender@example.com\nTo: me@example.com\nSubject: Sample\nMIME-Version: 1.0\n"
+            b'Content-Type: text/html; charset="iso-8859-1"\nContent-Transfer-Encoding: quoted-printable\n\n'
+            b"<p>Caf=E9 <b>cr=E8me</b></p><p>Line two<br>Line three</p>"
+        )
+        result = self.read_message(mod, message)
+
+        self.assertEqual(result["body"], "Café crème\n\nLine two\nLine three")
+        self.assertTrue(result["body_from_html"])
+
+    def test_read_prefers_real_plain_part_and_skips_html_extras(self):
+        mod = load_module()
+        plain = "Real plain body\nsecond line"
+        html = '<p>Different html body</p><a href="https://example.com/x">x</a>'
+        result = self.read_message(mod, self.alternative_message(plain, html))
+
+        self.assertEqual(result["body"], plain)
+        self.assertNotIn("body_from_html", result)
+        self.assertNotIn("links", result)
+
+    def test_read_of_plain_only_email_has_no_html_fields(self):
+        mod = load_module()
+        message = email.message_from_string(
+            "From: sender@example.com\nTo: me@example.com\nSubject: Hi\nContent-Type: text/plain; charset=utf-8\n\nJust text, no markup."
+        )
+        result = self.read_message(mod, message)
+
+        self.assertEqual(result["body"], "Just text, no markup.")
+        for key in ("has_html", "html_length", "body_from_html", "links"):
+            self.assertNotIn(key, result)
+
+    def test_unknown_charset_is_decoded_as_utf8_instead_of_failing(self):
+        mod = load_module()
+        message = email.message_from_string(
+            'From: sender@example.com\nContent-Type: text/plain; charset="x-no-such-charset"\n\nhello'
+        )
+
+        self.assertEqual(mod._extract_body(message), "hello")
 
 
 class RuntimeConfigReloadTests(unittest.TestCase):

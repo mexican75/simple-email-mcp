@@ -13,6 +13,8 @@
       "send_as": "alias@company.com",
       "display_name": "Jane Doe",
       "description": "Primary work mailbox",
+      "timezone": "America/New_York",
+      "generate_html": true,
       "password": "your-app-password",
       "provider": "outlook"
     },

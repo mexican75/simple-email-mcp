@@ -22,15 +22,22 @@ Configuration via accounts.json:
 
 import os, json, email, imaplib, smtplib, ssl, re, time, base64, mimetypes
 from contextlib import contextmanager
+from datetime import timezone, tzinfo
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from email.mime.base import MIMEBase
 from email import encoders
-from email.header import decode_header
+from email.errors import HeaderParseError
+from email.header import Header, decode_header
+from email.headerregistry import HeaderRegistry
 from email.message import Message
 from email.utils import parseaddr, parsedate_to_datetime, formatdate, make_msgid, getaddresses, formataddr
+from html import escape as html_escape
+from html.parser import HTMLParser
+from itertools import groupby
 from typing import Optional, Dict, Any
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("simple-email-mcp")
@@ -52,6 +59,13 @@ def _int_config(value: Any, default: int) -> int:
     except (TypeError, ValueError):
         return default
 
+def _bool_config(value: Any, default: bool) -> bool:
+    if value is None or value == "":
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "0", "no", "off")
+    return bool(value)
+
 def _load_accounts() -> None:
     global _accounts, _send_code, _sent_folder_cache
     _accounts = {}
@@ -60,9 +74,9 @@ def _load_accounts() -> None:
     config_path = os.environ.get("ACCOUNTS_FILE", str(Path(__file__).parent / "accounts.json"))
     if os.path.exists(config_path):
         try:
-            with open(config_path, "r") as f:
+            with open(config_path, "r", encoding="utf-8-sig") as f:
                 raw = json.load(f)
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):  # ValueError: not JSON or not UTF-8
             return
         if not isinstance(raw, dict):
             return
@@ -82,6 +96,9 @@ def _load_accounts() -> None:
                 "send_as": acct.get("send_as") or address,
                 "display_name": acct.get("display_name") or acct.get("from_name") or "",
                 "description": acct.get("description") or "",
+                "timezone": acct.get("timezone") or "",
+                "quote_line": acct.get("quote_line") or "",
+                "generate_html": _bool_config(acct.get("generate_html"), True),
                 "imap_host": acct.get("imap_host", defaults.get("imap_host", "imap.example.com")),
                 "imap_port": _int_config(acct.get("imap_port", defaults.get("imap_port", 993)), 993),
                 "smtp_host": acct.get("smtp_host", defaults.get("smtp_host", "smtp.example.com")),
@@ -99,6 +116,9 @@ def _load_accounts() -> None:
             "send_as": os.environ.get("SEND_AS", addr),
             "display_name": os.environ.get("EMAIL_DISPLAY_NAME", ""),
             "description": os.environ.get("EMAIL_DESCRIPTION", ""),
+            "timezone": os.environ.get("EMAIL_TIMEZONE", ""),
+            "quote_line": os.environ.get("EMAIL_QUOTE_LINE", ""),
+            "generate_html": _bool_config(os.environ.get("EMAIL_GENERATE_HTML"), True),
             "imap_host": os.environ.get("IMAP_HOST", "imap.example.com"),
             "imap_port": _int_config(os.environ.get("IMAP_PORT", "993"), 993),
             "smtp_host": os.environ.get("SMTP_HOST", "smtp.example.com"),
@@ -202,6 +222,10 @@ def _validate_account_record(acct: Dict[str, Any], index: int, seen_names: set[s
         summary["display_name"] = acct.get("display_name") or acct.get("from_name")
     if acct.get("description"):
         summary["description"] = acct.get("description")
+    if acct.get("timezone"):
+        summary["timezone"] = acct["timezone"]
+        if _account_timezone(acct) is None:
+            warnings.append(f"{account_label}: timezone '{acct['timezone']}' is unknown or time zone data is missing; using this computer's local time.")
     return summary
 
 def _validate_config() -> dict:
@@ -211,8 +235,10 @@ def _validate_config() -> dict:
 
     if os.path.exists(config_path):
         try:
-            with open(config_path, "r") as f:
+            with open(config_path, "r", encoding="utf-8-sig") as f:
                 raw = json.load(f)
+        except UnicodeDecodeError as e:
+            return {"ok": False, "source": "accounts_file", "config_path": config_path, "errors": [f"Config file is not saved as UTF-8: {e}"], "warnings": [], "accounts": []}
         except json.JSONDecodeError as e:
             return {"ok": False, "source": "accounts_file", "config_path": config_path, "errors": [f"Invalid JSON: {e}"], "warnings": [], "accounts": []}
         except OSError as e:
@@ -255,6 +281,7 @@ def _validate_config() -> dict:
         "send_as": os.environ.get("SEND_AS", addr),
         "display_name": os.environ.get("EMAIL_DISPLAY_NAME", ""),
         "description": os.environ.get("EMAIL_DESCRIPTION", ""),
+        "timezone": os.environ.get("EMAIL_TIMEZONE", ""),
         "imap_host": os.environ.get("IMAP_HOST", "imap.example.com"),
         "imap_port": os.environ.get("IMAP_PORT", "993"),
         "smtp_host": os.environ.get("SMTP_HOST", "smtp.example.com"),
@@ -375,63 +402,225 @@ def _parse_imap_list_response(raw_list: list) -> list[dict]:
                 folders.append({"name": _decode_imap_utf7(raw_name), "raw_name": raw_name, "delimiter": ".", "flags": ""})
     return folders
 
-def _decode_header_value(value: Optional[str]) -> str:
+def _decode_bytes(data: bytes, charset: Optional[str]) -> str:
+    """Bytes to text. A charset that is unknown or cannot decode them counts as UTF-8."""
+    if not charset or charset.lower() == "punycode":  # punycode is for host names and takes minutes on a long text
+        charset = "utf-8"
+    try:
+        text = data.decode(charset, errors="replace")
+    except (LookupError, ValueError):
+        text = data.decode("utf-8", errors="replace")
+    return text.encode("utf-8", errors="replace").decode("utf-8")  # some charsets give half characters, which cannot be sent
+
+def _decode_header_value(value: Any) -> str:
     if not value:
         return ""
-    parts = decode_header(value)
-    decoded = []
-    for fragment, charset in parts:
-        if isinstance(fragment, bytes):
-            decoded.append(fragment.decode(charset or "utf-8", errors="replace"))
-        else:
-            decoded.append(fragment)
-    return " ".join(decoded)
+    try:
+        parts = decode_header(value)
+    except HeaderParseError:
+        return str(value)
+    return " ".join(_decode_bytes(part, charset) if isinstance(part, bytes) else part for part, charset in parts)
 
-def _is_attachment_part(part: email.message.Message) -> bool:
+class _Mail(Message):
+    """A received mail. An attached mail in base64 or quoted-printable stays one file, because Python would read it without decoding it."""
+
+    def get_content_maintype(self):
+        encoded = str(self.get("Content-Transfer-Encoding", "")).lower() in ("base64", "quoted-printable")
+        return "application" if encoded and self.get_content_type().startswith("message/") else super().get_content_maintype()
+
+def _part_filename(part: Message) -> Optional[str]:
+    """The file name of a part, or None when it has none. A calendar invite always has one."""
+    try:
+        name = part.get_filename()
+    except ValueError:  # the name has a broken charset
+        return "(unnamed)"
+    if name is None:
+        return "invite.ics" if part.get_content_type() == "text/calendar" else None
+    return _decode_header_value(name) or "(unnamed)"
+
+def _is_attachment_part(part: Message) -> bool:
+    """Attached mails, and everything marked as an attachment or with a file name."""
+    return (
+        part.get_content_type().startswith("message/")
+        or "attachment" in str(part.get("Content-Disposition", "")).lower()
+        or _part_filename(part) is not None
+    )
+
+def _walk(part: Message, attached: bool = False):
+    """Every part of a mail, with whether it is an attachment. An attached mail is one part, nobody looks inside."""
+    attached = attached or _is_attachment_part(part)
+    if part.get_content_maintype() == "multipart" and part.is_multipart():
+        yield part, False
+        for child in part.get_payload():
+            yield from _walk(child, attached)
+    else:
+        yield part, attached
+
+def _attachment_bytes(part: Message) -> bytes:
+    """The content of an attachment. For an attached mail that is the whole mail."""
     if part.is_multipart():
-        return False
-    if "attachment" in str(part.get("Content-Disposition", "")):
-        return True
-    return part.get_filename() is not None
+        return b"".join(inner.as_bytes() for inner in part.get_payload())
+    return part.get_payload(decode=True) or b""
+
+def _as_file(part: Message) -> Message:
+    """A part that cannot be forwarded as it is, such as an attached mail, as a normal attachment."""
+    fallback = "message.eml" if part.get_content_type() in ("message/rfc822", "message/global") else "attachment"
+    file = MIMEBase("application", "octet-stream")
+    file.set_payload(_attachment_bytes(part))
+    encoders.encode_base64(file)
+    file.add_header("Content-Disposition", "attachment", filename=" ".join((_part_filename(part) or fallback).split()))
+    return file
+
+_HTML_BLOCK_TAGS = {"p", "div", "tr", "li", "ul", "ol", "table", "blockquote", "pre", "section", "article", "h1", "h2", "h3", "h4", "h5", "h6"}
+_HTML_SKIP_TAGS = {"script", "style", "head"}
+# The complete plain text, when a program sends the real mail only as HTML.
+_HTML_PLACEHOLDER_RE = re.compile("|".join((
+    r"your e?-?mail (client|program|reader|app|software|viewer) (does not|doesn.?t|cannot|can.?t) (support|display|show|read) html( e?-?mails?| messages?)?(, please use another one)?",
+    r"this is an html (e?-?mail|message)",
+    r"this (e?-?mail|message) (is|was sent) in html( format)?",
+    r"to (view|read|see) (this|the) (e?-?mail|message|e?-?mail message),? (please use an html[ -]compatible e?-?mail viewer|open it in a program that understands html)",
+    r"please (view|read|open) this (e?-?mail|message) (in|with) an html[ -](capable|compatible|enabled) (e?-?mail )?(client|program|reader|viewer)",
+    r"please enable html to (view|read|see|display) this (e?-?mail|message)",
+    r"(ihr|dein) e?-?mail-?(programm|client) (unterstützt|kann) (leider )?keine? html(-e?-?mails|-nachrichten)?( anzeigen)?",
+    r"diese (e?-?mail|nachricht) ist im html-?format",
+    r"(su|tu) (cliente|programa|lector) de (correo|e?-?mail)( electrónico)? no (soporta|admite|permite|puede (ver|leer|mostrar)) ((mensajes|correos) )?(en )?(formato )?html",
+    r"este (correo|mensaje)( electrónico)? está en (formato )?html",
+)), re.IGNORECASE)
+_MAX_LINKS = 30
+_MAX_LINK_CHARS = 2000
+_MAX_HTML_CHARS = 1_000_000  # read from an HTML mail
+_MAX_QUOTE_CHARS = 200_000  # of the original in a reply or forward
+_MAX_QUOTE_HTML_CHARS = 1_000_000
+_LINK_RE = re.compile(r"https?://([^\s/?#@\\]+@)?(\w[\w.-]*|\[[0-9a-f:.]+\])(:\d*)?([/?#].*)?|mailto:.+", re.IGNORECASE)
+
+def _is_link(url: str) -> bool:
+    """A web address with a host, or a mail address, without control characters or other invisible ones."""
+    return len(url) <= _MAX_LINK_CHARS and url.isprintable() and _LINK_RE.fullmatch(url) is not None
+
+# Whitespace inside <pre> is kept: it passes the cleanup of the other text as private characters.
+_PRE_HIDE = str.maketrans(" \t\n", "\ue000\ue001\ue002", "\r")
+_PRE_SHOW = str.maketrans("\ue000\ue001\ue002", " \t\n")
+
+class _HTMLToText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out: list[str] = []
+        self.links: list[dict] = []
+        self._skip = self._pre = 0
+        self._href: Optional[str] = None
+        self._link_text: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in _HTML_SKIP_TAGS:
+            self._skip += 1
+        elif tag in _HTML_BLOCK_TAGS or tag in ("br", "hr"):
+            self.out.append("\n")
+        elif tag in ("td", "th"):
+            self.out.append(" ")
+        if tag == "pre":
+            self._pre += 1
+        elif tag == "li":
+            self.out.append("- ")
+        elif tag == "a" and not self._skip:
+            self._href = (dict(attrs).get("href") or "").strip()
+            self._link_text = []
+
+    def handle_endtag(self, tag):
+        if tag in _HTML_SKIP_TAGS:
+            self._skip = max(0, self._skip - 1)
+        elif tag in _HTML_BLOCK_TAGS:
+            self.out.append("\n")
+            if tag == "pre":
+                self._pre = max(0, self._pre - 1)
+        elif tag == "a" and self._href is not None:
+            href, text = self._href, " ".join("".join(self._link_text).split())
+            self._href = None
+            if _is_link(href):
+                self.out.append(href if not text else ("" if text == href else f" ({href})"))
+                self.links.append({"url": href} if text in ("", href) else {"text": text[:80], "url": href})
+
+    def handle_data(self, data):
+        if self._skip:
+            return
+        self.out.append(data.translate(_PRE_HIDE) if self._pre else re.sub(r"\s+", " ", data))
+        if self._href is not None:
+            self._link_text.append(data)
+
+def _html_to_text(html: str) -> tuple[str, list[dict]]:
+    parser = _HTMLToText()
+    html = re.sub(r"(<\w[^<>]*)data:image/[\w.+-]+;base64,[\w+/=\s]+", r"\1", html)  # pictures inside a tag
+    try:
+        parser.feed(html[:_MAX_HTML_CHARS])
+        # What is left now is the last text, or a tag that never ends. Closing a long one of those can take minutes.
+        if len(parser.rawdata) < 1000 or "<" not in parser.rawdata:
+            parser.close()
+    except (AssertionError, ValueError):  # HTML the parser cannot handle: keep the text before it
+        pass
+    text = "\n".join(line.strip() for line in "".join(parser.out).split("\n"))
+    seen: set[str] = set()
+    links = [l for l in parser.links if not (l["url"] in seen or seen.add(l["url"]))]
+    text = re.sub(r"\n{3,}", "\n\n", text).strip().translate(_PRE_SHOW)
+    return text if len(html) <= _MAX_HTML_CHARS else text + "\n[...]", links
+
+def _decode_part(part: email.message.Message) -> str:
+    return _decode_bytes(part.get_payload(decode=True) or b"", part.get_content_charset())
+
+def _find_body(part: Message) -> list[tuple[str, str]]:
+    """The texts of a mail in order, each as plain text and as HTML. Attachments, and everything inside them, are left out."""
+    kind = part.get_content_type()
+    if _is_attachment_part(part):
+        return []
+    if not part.is_multipart():
+        text = _decode_part(part) if kind in ("text/plain", "text/html") else ""
+        return [] if not text.strip() else [(text, "")] if kind == "text/plain" else [("", text)]
+    children = part.get_payload()
+    if kind == "multipart/related":  # one text with its pictures
+        start = str(part.get_param("start", "")).strip()
+        children = [c for c in children if start and str(c.get("Content-ID", "")).strip() == start][:1] or children[:1]
+    found = [texts for texts in map(_find_body, children) if texts]
+    if kind == "multipart/alternative" and found:  # the same text in several formats
+        plain = next((texts for texts in found if all(p for p, _ in texts)), [])
+        html = next((texts for texts in found if any(h for _, h in texts)), [])
+        return [("\n\n".join(p for p, _ in plain), "\n".join(h or _text_to_html(p) for p, h in html))]
+    return [text for texts in found for text in texts]
+
+def _extract_body_info(msg: email.message.Message) -> dict:
+    texts, links, html_length, from_html = [], [], 0, False
+    for text, html in _find_body(msg):
+        # HTML is used when there is no plain text, or only one that says the program cannot show HTML.
+        if html and (not text or _HTML_PLACEHOLDER_RE.fullmatch(" ".join(text.split()).rstrip(".! "))):
+            text, found = _html_to_text(html)
+            links += found
+            from_html = True
+        html_length += len(html)
+        texts.append(text)
+    body = "\n\n".join(texts)
+    if not msg.is_multipart() and not _is_attachment_part(msg) and msg.get_content_type() not in ("text/plain", "text/html"):
+        body = "(The text of this mail could not be read.)"
+    return {"body": body, "html_length": html_length, "from_html": from_html, "links": links}
 
 def _extract_body(msg: email.message.Message) -> str:
-    if msg.is_multipart():
-        text_part = html_part = None
-        for part in msg.walk():
-            if _is_attachment_part(part):
-                continue
-            ct = part.get_content_type()
-            if ct == "text/plain" and text_part is None:
-                text_part = part
-            elif ct == "text/html" and html_part is None:
-                html_part = part
-        chosen = text_part or html_part
-        if chosen:
-            payload = chosen.get_payload(decode=True)
-            charset = chosen.get_content_charset() or "utf-8"
-            return payload.decode(charset, errors="replace") if payload else ""
-        return ""
-    else:
-        payload = msg.get_payload(decode=True)
-        charset = msg.get_content_charset() or "utf-8"
-        return payload.decode(charset, errors="replace") if payload else ""
+    """The text to quote in a reply or forward. A very long one is cut."""
+    body = _extract_body_info(msg)["body"]
+    return body if len(body) <= _MAX_QUOTE_CHARS else body[:_MAX_QUOTE_CHARS] + "\n[...]"
 
 def _list_attachments(msg: email.message.Message) -> list[dict]:
     attachments = []
-    if not msg.is_multipart():
-        return attachments
-    for idx, part in enumerate(msg.walk()):
-        if not _is_attachment_part(part):
+    for idx, (part, attached) in enumerate(_walk(msg)):
+        if not attached:
             continue
         disp = str(part.get("Content-Disposition", "")).lower()
         disposition = "attachment" if "attachment" in disp else ("inline" if "inline" in disp else "")
-        filename = _decode_header_value(part.get_filename())
-        size = len(part.get_payload(decode=True) or b"")
+        filename = _part_filename(part)
+        try:
+            size = len(_attachment_bytes(part))
+        except Exception:  # a damaged attachment must not hide the others
+            size = None
         attachments.append({"index": idx, "filename": filename or "(unnamed)", "size_bytes": size, "content_type": part.get_content_type(), "disposition": disposition})
     return attachments
 
 def _msg_to_summary(msg: email.message.Message, uid: str) -> dict:
-    date_str = msg.get("Date", "")
+    date_str = str(msg.get("Date", ""))
     try:
         date_formatted = parsedate_to_datetime(date_str).strftime("%Y-%m-%d %H:%M")
     except Exception:
@@ -486,39 +675,250 @@ def _smtp_send(acct: Dict[str, Any], sender: str, recipients: list[str], mime_st
             server.login(acct["address"], acct["password"])
             server.sendmail(sender, recipients, mime_str)
 
-def _quote_body(body: str, sender: str, date: str) -> str:
+# ─── Outgoing format: quote line, forward header, HTML part ──────────────────
+
+def _account_timezone(acct: Dict[str, Any]) -> Optional[tzinfo]:
+    """The account's time zone. None means this computer's local time: not set, unknown name, or no tz data."""
+    try:
+        return ZoneInfo(acct["timezone"]) if acct.get("timezone") else None
+    except Exception:
+        return None
+
+def _clean_header(value: Any) -> str:
+    """Decode a header and put it on one line."""
+    return " ".join(_decode_header_value(value).split())
+
+def _split_sender(header: Any) -> tuple[str, str]:
+    """Split a From header into (display name, address). The name is empty when there is none."""
+    value = " ".join(str(header or "").split())
+    match = re.match(r'((?:"(?:[^"\\]|\\.)*"|[^"<])*)<([^<>]+)>', value)  # a "<" inside quotes belongs to the name
+    name, addr = (match.group(1), match.group(2)) if match else parseaddr(value)
+    name, addr = _clean_header(name).strip('"\' ').replace('\\"', '"'), addr.strip() or value
+    return ("" if name.lower() == addr.lower() else name), addr
+
+def _original_fields(orig: Message, acct: Dict[str, Any], fallback_sender: str = "") -> Dict[str, str]:
+    """What a quote_line or forward_header can show about the original mail."""
+    name, addr = _split_sender(orig.get("From") or fallback_sender)
+    try:
+        when = parsedate_to_datetime(orig.get("Date"))
+        # A date without a zone is UTC.
+        when = (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).astimezone(_account_timezone(acct))
+        date, clock = f"{when:%Y-%m-%d}", f"{when:%H:%M}"
+    except Exception:
+        date = clock = ""
+    return {
+        "name": name or addr, "email": addr, "from_name": name or addr, "from_email": addr,
+        "sender": f"{name} <{addr}>" if name else addr, "date": date, "time": clock,
+        "subject": _clean_header(orig.get("Subject")), "to": _clean_header(orig.get("To")),
+    }
+
+_PLACEHOLDER_RE = re.compile(r"\{(\w+)\}")
+
+def _fill(template: str, fields: Dict[str, str]) -> str:
+    """Replace known {placeholders} once. Unknown ones and stray braces stay as they are."""
+    return _PLACEHOLDER_RE.sub(lambda m: fields.get(m.group(1), m.group()), template)
+
+def _quote_line(template: Any, fields: Dict[str, str]) -> str:
+    """The line above a quoted original: the template on one line, or a neutral line without words."""
+    template = " ".join(str(template or "").split())
+    date_missing = not fields["date"] and ("{date}" in template or "{time}" in template)
+    if not template or date_missing:
+        template = "{sender}, {date} {time}:" if fields["date"] else "{sender}:"
+    return _fill(template, fields)
+
+_FORWARD_HEADER = "---------- Forwarded message ----------\nFrom: {sender}\nDate: {date} {time}\nSubject: {subject}\nTo: {to}"
+
+def _forward_header(template: Any, fields: Dict[str, str]) -> str:
+    """The block above a forwarded original. Lines that would show only missing values are left out."""
+    lines = str(template or _FORWARD_HEADER).splitlines()
+    names = [_PLACEHOLDER_RE.findall(line) for line in lines]
+    return "\n".join(_fill(line, fields) for line, used in zip(lines, names) if not used or any(fields.get(n, n) for n in used))
+
+def _quote_body(body: str, quote_line: str) -> str:
     quoted = "\n".join(f"> {line}" for line in body.splitlines())
-    return f"On {date}, {sender} wrote:\n{quoted}"
+    return f"{quote_line}\n{quoted}"
 
-def _parse_address_list(*fields: Optional[str]) -> list[str]:
-    """Return deduplicated SMTP mailbox addresses from RFC-style fields.
+_URL_RE = re.compile(r"https?://\w[^\s<>\"]*", re.IGNORECASE)
+_MAX_QUOTE_DEPTH = 10
 
-    Outlook sometimes emits an invalid but common form such as
-    ``Doe, Jane <jane@example.com>`` (an unquoted comma in the display name).
-    ``parseaddr`` rejects the whole value, while ``getaddresses`` still finds
-    the angle-bracket mailbox alongside a bogus display-name fragment.  Keep
-    only syntactically plausible mailbox values so those fragments can never
-    reach the SMTP envelope.
-    """
-    addresses = []
-    seen = set()
-    unfolded_fields = [re.sub(r"\r?\n[ \t]*", " ", field) for field in fields if field]
-    for _, addr in getaddresses(unfolded_fields):
-        if not _looks_like_email(addr):
+def _trim_url(url: str) -> str:
+    """Drop sentence punctuation that follows a link, and a closing bracket the link did not open."""
+    end, extra_closing = len(url), url.count(")") - url.count("(")
+    while end and (url[end - 1] in ".,;:!?'" or (url[end - 1] == ")" and extra_closing > 0)):
+        if url[end - 1] == ")":
+            extra_closing -= 1
+        end -= 1
+    return url[:end]
+
+def _escape_text(text: str) -> str:
+    escaped = html_escape(text.expandtabs(4))
+    return re.sub(r" {2,}", lambda m: "&nbsp;" * (len(m.group()) - 1) + " ", escaped)
+
+def _line_to_html(line: str) -> str:
+    out, pos = [], 0
+    for match in _URL_RE.finditer(line):
+        url = _trim_url(match.group())
+        if not _is_link(url):
             continue
-        normalized = addr.strip().lower()
-        if normalized and normalized not in seen:
-            seen.add(normalized)
-            addresses.append(addr.strip())
+        out.append(_escape_text(line[pos:match.start()]))
+        out.append(f'<a href="{html_escape(url)}">{html_escape(url)}</a>')
+        pos = match.start() + len(url)
+    out.append(_escape_text(line[pos:]))
+    return "".join(out)
+
+def _text_to_html(text: str) -> str:
+    """Plain text to simple HTML: blank lines separate paragraphs, line breaks stay, links are clickable."""
+    lines = [line.rstrip() for line in text.splitlines()]
+    return "\n".join(
+        '<p dir="auto">' + "<br>\n".join(_line_to_html(line) for line in group) + "</p>"
+        for has_text, group in groupby(lines, key=bool) if has_text
+    )
+
+def _blockquote(inner_html: str) -> str:
+    return f'<blockquote type="cite" style="margin:0 0 0 0.8ex;border-left:1px solid #ccc;padding-left:1ex">\n{inner_html}\n</blockquote>'
+
+def _quoted_text_to_html(text: str, depth: int = 0) -> str:
+    """HTML for the plain text of an original mail. Lines it already quoted with '>' become nested quotes."""
+    out = []
+    for is_quote, group in groupby(text.splitlines(), key=lambda line: line.startswith(">")):
+        if is_quote and depth < _MAX_QUOTE_DEPTH:
+            inner = "\n".join(re.sub(r"^> ?", "", line) for line in group)
+            out.append(_blockquote(_quoted_text_to_html(inner, depth + 1)))
+        else:
+            out.append(_text_to_html("\n".join(group)))
+    return "\n".join(block for block in out if block)
+
+def _original_to_html(text: str) -> str:
+    """The original mail as HTML. When its quotes or characters make that far too long, it stays plain lines."""
+    html = _quoted_text_to_html(text)
+    return html if len(html) <= _MAX_QUOTE_HTML_CHARS else f'<pre style="white-space:pre-wrap">{html_escape(text, quote=False)}</pre>'
+
+def _html_document(inner_html: str) -> str:
+    return f'<!DOCTYPE html>\n<html>\n<head><meta charset="utf-8"></head>\n<body>\n{inner_html}\n</body>\n</html>\n'
+
+def _html_with_original(acct: Dict[str, Any], body: str, body_html: Optional[str], intro: str, original: str) -> Optional[str]:
+    """HTML part for a reply or forward: our text, the intro line(s), then the original as a quote."""
+    if not body_html and not acct.get("generate_html", True):
+        return None
+    quote = f"{_text_to_html(intro)}\n{_blockquote(_original_to_html(original))}"
+    if body_html:
+        # In a whole HTML document the quote goes before the last </body>, else at the end.
+        ends = list(re.finditer(r"</body\s*>", body_html, re.IGNORECASE)) or list(re.finditer(r"</html\s*>", body_html, re.IGNORECASE))
+        end = ends[-1].start() if ends else len(body_html)
+        return f"{body_html[:end]}<br><br>{quote}{body_html[end:]}"
+    return _html_document(f"{_text_to_html(body)}\n{quote}".lstrip("\n"))
+
+# What can hold a comma, or even an address, and still is only a name: quotes, comments and encoded words.
+_NAME_RE = re.compile(r'"(?:[^"\\]|\\.)*"|\((?:[^()\\]|\\.)*\)|=\?[^?\s]*\?[^?\s]*\?[^?\s]*\?=|\\.')
+_ADDRESS_ENTRY_RE = re.compile(rf"((?:{_NAME_RE.pattern}|<[^<>]*>|[^,;:])*)([,;:]|$)")
+_ADDRESS_RE = re.compile(r"""(?:[\w!#$%&'*+/=?^`{|}~.-]+|"(?:[^"\\]|\\.)+")@[\w-]+(?:\.[\w-]+)+""", re.ASCII)
+
+def _is_address(value: str) -> bool:
+    return bool(_ADDRESS_RE.fullmatch(value)) and "=?" not in value  # never from an encoded word
+
+def _address_key(address: str) -> str:
+    """Only the domain is the same in upper and lower case."""
+    local, _, domain = address.rpartition("@")
+    return f"{local}@{domain.lower()}"
+
+def _read_addresses(value: Any, open_group: bool = False) -> list[str]:
+    """The addresses in a field such as To. Raises ValueError with the entry that cannot be read, so that nobody is left out unnoticed.
+
+    Takes a header as it is, not decoded: an encoded name may contain ", other@example.com", which is not a recipient.
+    ``open_group`` accepts a group without its end, such as "Team: a@example.com".
+    """
+    value = " ".join(str(value or "").split())
+    if len(value) <= 2000:  # Python's parser takes very long for a long hostile value
+        try:
+            # It would decode encoded words, so it gets "=?" as the name instead.
+            field = HeaderRegistry()("To", _NAME_RE.sub(lambda m: '"=?"' if "=?" in m.group() else m.group(), value))
+            addresses = [a.addr_spec for a in field.addresses]
+            if not field.defects and all(map(_is_address, addresses)):
+                return addresses
+        except Exception:  # it fails on some invalid values
+            pass
+    # Not valid, but common: names with an unquoted comma or an unquoted address, and semicolons between addresses.
+    addresses = []
+    name_start, groups = "", 0  # name_start is Doe in: Doe, Jane <jane@example.com>
+    for entry, separator in _ADDRESS_ENTRY_RE.findall(value):
+        plain = _NAME_RE.sub(" ", entry).strip()
+        if separator == ":":  # a group starts
+            if name_start or "@" in plain:
+                raise ValueError(name_start or entry)
+            groups += 1
+        elif entry.strip():
+            match = re.fullmatch(r"[^<>]*<([^<>]*)>", plain)
+            address = match.group(1).strip() if match else plain
+            if "<" not in plain and "@" not in _decode_header_value(entry):
+                name_start = entry
+            elif (name_start and not match) or not _is_address(address):
+                raise ValueError(name_start or entry)
+            else:
+                name_start = ""
+                addresses.append(address)
+        if name_start and separator != ",":
+            raise ValueError(name_start)
+        if separator == ";":
+            groups = max(0, groups - 1)
+    if groups and not open_group:
+        raise ValueError(value)
     return addresses
 
-def _reply_address(msg: Message) -> Optional[str]:
-    """Resolve Reply-To/From to one safe SMTP mailbox address."""
-    candidates = _parse_address_list(
-        _decode_header_value(msg.get("Reply-To")),
-        _decode_header_value(msg.get("From")),
-    )
-    return candidates[0] if candidates else None
+def _parse_address_list(*fields: Optional[str]) -> list[str]:
+    """The addresses in some fields, each one once. Raises ValueError like _read_addresses."""
+    addresses: Dict[str, str] = {}
+    for field in fields:
+        for address in _read_addresses(field):
+            addresses.setdefault(_address_key(address), address)
+    return list(addresses.values())
+
+def _header_addresses(msg: Message, *headers: str) -> list[str]:
+    """The addresses in some headers of a received mail, each one once. Raises ValueError when one cannot be read."""
+    addresses: Dict[str, str] = {}
+    for header in headers:
+        for value in msg.get_all(header, []):
+            try:
+                found = _read_addresses(value, open_group=header != "Reply-To")
+                if not found and header == "Reply-To":
+                    raise ValueError(value)
+            except ValueError as e:
+                raise ValueError(f"Cannot read an address in the {header} header of the original: {str(e).strip()[:100] or '(empty)'}. Nothing was sent. Use send with explicit addresses.") from None
+            for address in found:
+                addresses.setdefault(_address_key(address), address)
+    return list(addresses.values())
+
+def _shown_addresses(msg: Message, header: str) -> str:
+    """What read shows: one From, To or Cc as it is. Of several, and of Reply-To, the addresses that an answer would go to."""
+    values = msg.get_all(header, [])
+    if len(values) < 2 and header != "Reply-To":
+        return _decode_header_value(msg.get(header))
+    try:
+        return ", ".join(_header_addresses(msg, header))
+    except ValueError:
+        return f"(cannot be read, an answer to it would not be sent) {', '.join(map(_decode_header_value, values))}"
+
+def _reply_addresses(msg: Message) -> list[str]:
+    """Who gets a reply: everybody in Reply-To, or else in From."""
+    return _header_addresses(msg, "Reply-To") or _header_addresses(msg, "From")
+
+_MESSAGE_ID_RE = re.compile(r"<[!-;=?-~]+>")
+_MAX_REFERENCES = 30
+
+def _thread_headers(orig: Message) -> Dict[str, Optional[str]]:
+    """In-Reply-To and References for an answer: the chain of the original, then the original itself."""
+    raw_id = str(orig.get("Message-ID") or "").strip()
+    if not raw_id:
+        return {"in_reply_to": None, "references": None}
+    parent = (_MESSAGE_ID_RE.findall(raw_id) or [raw_id])[0]
+    chain = _MESSAGE_ID_RE.findall(str(orig.get("References") or ""))
+    if not chain:
+        chain = _MESSAGE_ID_RE.findall(str(orig.get("In-Reply-To") or ""))
+        if len(chain) > 1:  # not clear which one is the parent
+            chain = []
+    chain = [i for i in dict.fromkeys(chain) if i != parent]
+    if len(chain) > _MAX_REFERENCES:  # the first one and the latest ones hold a thread together
+        chain = chain[:1] + chain[1 - _MAX_REFERENCES:]
+    return {"in_reply_to": parent, "references": " ".join(chain + [parent])}
 
 def _split_attachment_paths(file_attachments: Optional[str]) -> list[str]:
     if not file_attachments:
@@ -558,6 +958,11 @@ def _format_from_header(acct: Dict[str, Any]) -> str:
         return formataddr((display_name, sender))
     return sender
 
+def _address_header(value: str) -> str:
+    """A To or Cc header. Only the names are encoded, so that mail programs can read the addresses."""
+    names = {addr: _clean_header(name) for name, addr in getaddresses([re.sub(r"\r?\n[ \t]*", " ", value)])}
+    return ", ".join(formataddr((names.get(addr, ""), addr)) for addr in _parse_address_list(value))
+
 def _compose_and_send(
     acct: Dict[str, Any], to: str, subject: str, body: str,
     body_html: Optional[str] = None, cc: Optional[str] = None, bcc: Optional[str] = None,
@@ -565,20 +970,26 @@ def _compose_and_send(
     file_attachments: Optional[str] = None, inline_attachments: Optional[str] = None,
     calendar_ics: Optional[str] = None, forwarded_parts: Optional[list] = None,
 ) -> dict:
+    for field, value in (("to", to), ("cc", cc), ("bcc", bcc)):
+        try:
+            _read_addresses(value)
+        except ValueError as e:
+            return {"error": f"Cannot read an address in '{field}': {str(e).strip()[:100]}. Nothing was sent."}
     has_attachments = bool(file_attachments and file_attachments.strip()) or bool(inline_attachments) or bool(forwarded_parts)
-    # Build body part
+    # Plain text plus HTML. Without body_html, the HTML is made from the plain text unless the account turns that off.
+    if not body_html and acct.get("generate_html", True):
+        body_html = _html_document(_text_to_html(body))
+    body_part = MIMEText(body, "plain", "utf-8")
+    if body_html or calendar_ics:
+        alternative = MIMEMultipart("alternative")
+        alternative.attach(body_part)
+        body_part = alternative
+    if body_html:
+        body_part.attach(MIMEText(body_html, "html", "utf-8"))
     if calendar_ics:
-        body_part = MIMEMultipart("alternative")
-        body_part.attach(MIMEText(body, "plain", "utf-8"))
         ics_part = MIMEText(calendar_ics, "calendar", "utf-8")
         ics_part.replace_header("Content-Type", "text/calendar; method=REQUEST; charset=utf-8")
         body_part.attach(ics_part)
-    elif body_html:
-        body_part = MIMEMultipart("alternative")
-        body_part.attach(MIMEText(body, "plain", "utf-8"))
-        body_part.attach(MIMEText(body_html, "html", "utf-8"))
-    else:
-        body_part = MIMEText(body, "plain", "utf-8")
     # Only wrap in multipart/mixed if there are attachments
     if has_attachments:
         mime = MIMEMultipart("mixed")
@@ -587,11 +998,13 @@ def _compose_and_send(
         mime = body_part
     sender = _sender_address(acct)
     mime["From"] = _format_from_header(acct)
-    mime["To"] = to
-    mime["Subject"] = subject
+    mime["To"] = _address_header(to)
+    # A header line may have 998 characters and is split at spaces. A longer word has to be encoded.
+    long_word = any(len(word) > 900 for word in subject.split())
+    mime["Subject"] = Header(subject, "utf-8" if long_word else None, header_name="Subject").encode(maxlinelen=75)
     mime["Date"] = formatdate(localtime=True)
     mime["Message-ID"] = make_msgid(domain=sender.split("@", 1)[1])
-    if cc: mime["Cc"] = cc
+    if cc: mime["Cc"] = _address_header(cc)
     if in_reply_to: mime["In-Reply-To"] = in_reply_to
     if references: mime["References"] = references
     if file_attachments:
@@ -633,7 +1046,7 @@ def _compose_and_send(
     if not to_recipients:
         return {"error": "No valid recipient address found in 'to'."}
     recipients = _parse_address_list(to, cc, bcc)
-    mime_str = mime.as_string()
+    mime_str = mime.as_string(maxheaderlen=900)
     _smtp_send(acct, sender, recipients, mime_str)
     sent_warning = _save_to_sent(acct, mime_str)
     result = {"status": "sent", "from": sender, "to": to, "subject": subject}
@@ -643,6 +1056,15 @@ def _compose_and_send(
     return result
 
 # ─── Action schemas for lazy discovery ──────────────────────────────────────
+_QUOTE_LINE_HELP = (
+    "str, optional but please always pass it: the line above the quoted mail. Write it in the language of your mail, the way "
+    "normal mail programs do. German example: 'Am 10.12.2026 um {time} schrieb {name} <{email}>:'. "
+    "Placeholders: {name}, {email}, {date} (2026-12-10), {time} (10:03). Default: 'Name <x@example.com>, 2026-12-10 10:03:'"
+)
+_FORWARD_HEADER_HELP = (
+    "str, optional: the lines above the forwarded mail, in the language of your mail. "
+    "Placeholders: {from_name}, {from_email}, {date}, {time}, {subject}, {to}. Default: From, Date, Subject and To in English"
+)
 ACTION_SCHEMAS: Dict[str, Any] = {
     "validate_config":    {"description": "Validate accounts.json or environment configuration without logging into IMAP/SMTP.", "params": {}},
     "list_accounts":      {"description": "List configured email accounts.", "params": {}},
@@ -651,9 +1073,9 @@ ACTION_SCHEMAS: Dict[str, Any] = {
     "search":             {"description": "Search emails (IMAP: FROM, TO, SUBJECT, BODY, SINCE, BEFORE, UNSEEN, SEEN, FLAGGED). Example: 'FROM john SINCE 01-Feb-2025'", "params": {"query": "str, required", "account": "str, optional", "folder": "str, default=INBOX", "limit": "int, default=20"}},
     "read":               {"description": "Read full email by UID.", "params": {"uid": "str, required", "account": "str, optional", "folder": "str, default=INBOX"}},
     "send":               {"description": "Send email. confirmation_code required if send_code configured.", "params": {"to": "str, required", "subject": "str, required", "body": "str, required", "account": "str, optional", "cc": "str, optional", "bcc": "str, optional", "body_html": "str, optional", "attachments": "str, optional (comma-separated paths)", "attachments_inline": 'str, optional (JSON: [{"filename":"f.pdf","content_base64":"...","content_type":"..."}])', "calendar_ics": "str, optional", "confirmation_code": "str, optional"}},
-    "reply":              {"description": "Reply to an email.", "params": {"uid": "str, required", "body": "str, required", "account": "str, optional", "folder": "str, default=INBOX", "body_html": "str, optional", "attachments": "str, optional", "confirmation_code": "str, optional"}},
-    "reply_all":          {"description": "Reply to all recipients.", "params": {"uid": "str, required", "body": "str, required", "account": "str, optional", "folder": "str, default=INBOX", "body_html": "str, optional", "attachments": "str, optional", "confirmation_code": "str, optional"}},
-    "forward":            {"description": "Forward an email.", "params": {"uid": "str, required", "to": "str, required", "account": "str, optional", "folder": "str, default=INBOX", "body": "str, optional", "include_attachments": "bool, default=true", "attachments": "str, optional", "confirmation_code": "str, optional"}},
+    "reply":              {"description": "Reply to an email. Goes to reply_to if the mail has one.", "params": {"uid": "str, required", "body": "str, required", "account": "str, optional", "folder": "str, default=INBOX", "body_html": "str, optional", "attachments": "str, optional", "quote_line": _QUOTE_LINE_HELP, "confirmation_code": "str, optional"}},
+    "reply_all":          {"description": "Reply to all recipients. Goes to reply_to if the mail has one.", "params": {"uid": "str, required", "body": "str, required", "account": "str, optional", "folder": "str, default=INBOX", "body_html": "str, optional", "attachments": "str, optional", "quote_line": _QUOTE_LINE_HELP, "confirmation_code": "str, optional"}},
+    "forward":            {"description": "Forward an email.", "params": {"uid": "str, required", "to": "str, required", "cc": "str, optional", "bcc": "str, optional", "account": "str, optional", "folder": "str, default=INBOX", "body": "str, optional", "include_attachments": "bool, default=true", "attachments": "str, optional", "forward_header": _FORWARD_HEADER_HELP, "confirmation_code": "str, optional"}},
     "move":               {"description": "Move email to another folder.", "params": {"uid": "str, required", "destination_folder": "str, required", "account": "str, optional", "source_folder": "str, default=INBOX"}},
     "mark":               {"description": "Mark email read/unread/flag/unflag.", "params": {"uid": "str, required", "action": "read|unread|flag|unflag", "account": "str, optional", "folder": "str, default=INBOX"}},
     "save_attachment":    {"description": "Save attachment to disk.", "params": {"uid": "str, required", "attachment_index": "int, required", "save_path": "str, required", "account": "str, optional", "folder": "str, default=INBOX", "overwrite": "bool, default=false"}},
@@ -764,15 +1186,26 @@ async def _do_read(account: Optional[str], uid: str, folder: str) -> str:
             raw = msg_data[0][1] if isinstance(msg_data[0], tuple) else msg_data[0]
             if not isinstance(raw, bytes):
                 return "Error: Unexpected response format."
-            msg = email.message_from_bytes(raw)
-            body = _extract_body(msg)
-            attachments = _list_attachments(msg)
-            date_str = msg.get("Date", "")
+            msg = email.message_from_bytes(raw, _Mail)
+            body_info = _extract_body_info(msg)
+            try:
+                attachments = _list_attachments(msg)
+            except Exception as e:  # the text is still worth showing
+                attachments = [{"error": f"Could not list the attachments: {e}"}]
+            date_str = str(msg.get("Date", ""))
             try:
                 date_formatted = parsedate_to_datetime(date_str).strftime("%Y-%m-%d %H:%M:%S %Z")
             except Exception:
                 date_formatted = date_str
-            return json.dumps({"account": acct["address"], "uid": uid, "from": _decode_header_value(msg.get("From")), "to": _decode_header_value(msg.get("To")), "cc": _decode_header_value(msg.get("Cc")), "subject": _decode_header_value(msg.get("Subject")), "date": date_formatted, "message_id": msg.get("Message-ID", ""), "in_reply_to": msg.get("In-Reply-To", ""), "body": body[:50000], "attachments": attachments}, indent=2, ensure_ascii=False)
+            result = {"account": acct["address"], "uid": uid, "from": _shown_addresses(msg, "From"), **({"reply_to": _shown_addresses(msg, "Reply-To")} if "Reply-To" in msg else {}), "to": _shown_addresses(msg, "To"), "cc": _shown_addresses(msg, "Cc"), "subject": _decode_header_value(msg.get("Subject")), "date": date_formatted, "message_id": str(msg.get("Message-ID", "")), "in_reply_to": str(msg.get("In-Reply-To", "")), "body": body_info["body"][:50000], "attachments": attachments}
+            if body_info["html_length"]:
+                result["has_html"] = True
+                result["html_length"] = body_info["html_length"]
+            if body_info["from_html"]:
+                result["body_from_html"] = True
+                if body_info["links"]:
+                    result["links"] = body_info["links"][:_MAX_LINKS]
+            return json.dumps(result, indent=2, ensure_ascii=False)
     except Exception as e:
         return f"Error reading email: {e}"
 
@@ -782,7 +1215,7 @@ async def _do_send(p: Dict[str, Any]) -> str:
         return blocked
     try:
         acct = _resolve_account(p.get("account"))
-        in_reply_to = references = None
+        thread: Dict[str, Optional[str]] = {}
         if p.get("reply_to_uid"):
             try:
                 with _imap_session(acct, folder=p.get("reply_to_folder", "INBOX")) as conn:
@@ -790,12 +1223,9 @@ async def _do_send(p: Dict[str, Any]) -> str:
                     if status == "OK" and msg_data and msg_data[0]:
                         raw = msg_data[0][1] if isinstance(msg_data[0], tuple) else msg_data[0]
                         if isinstance(raw, bytes):
-                            orig_id = email.message_from_bytes(raw).get("Message-ID", "")
-                            if orig_id:
-                                in_reply_to = orig_id
-                                references = orig_id
+                            thread = _thread_headers(email.message_from_bytes(raw))
             except Exception: pass
-        result = _compose_and_send(acct, p["to"], p["subject"], p["body"], body_html=p.get("body_html"), cc=p.get("cc"), bcc=p.get("bcc"), in_reply_to=in_reply_to, references=references, file_attachments=p.get("attachments"), inline_attachments=p.get("attachments_inline"), calendar_ics=p.get("calendar_ics"))
+        result = _compose_and_send(acct, p["to"], p["subject"], p["body"], body_html=p.get("body_html"), cc=p.get("cc"), bcc=p.get("bcc"), **thread, file_attachments=p.get("attachments"), inline_attachments=p.get("attachments_inline"), calendar_ics=p.get("calendar_ics"))
         if "error" in result:
             return f"Error: {result['error']}"
         return json.dumps(result, indent=2)
@@ -816,22 +1246,17 @@ async def _do_reply(p: Dict[str, Any]) -> str:
             raw = msg_data[0][1] if isinstance(msg_data[0], tuple) else msg_data[0]
             if not isinstance(raw, bytes):
                 return "Error: Unexpected response format."
-            orig = email.message_from_bytes(raw)
-        orig_from = _decode_header_value(orig.get("From"))
+            orig = email.message_from_bytes(raw, _Mail)
         orig_subject = _decode_header_value(orig.get("Subject"))
-        orig_date = orig.get("Date", "")
         orig_body = _extract_body(orig)
-        orig_msg_id = orig.get("Message-ID", "")
-        reply_addr = _reply_address(orig)
-        if not reply_addr:
+        to_addrs = _reply_addresses(orig)
+        if not to_addrs:
             return "Error: Original email has no valid Reply-To or From address."
         subject = orig_subject if re.match(r'(?i)^Re:\s', orig_subject) else f"Re: {orig_subject}"
-        full_body = f"{p['body']}\n\n{_quote_body(orig_body, orig_from, orig_date)}"
-        full_body_html = None
-        if p.get("body_html"):
-            quoted_html = orig_body.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>")
-            full_body_html = f"{p['body_html']}<br><br><div style='border-left:2px solid #ccc;padding-left:10px;color:#555;'>On {orig_date}, {orig_from} wrote:<br>{quoted_html}</div>"
-        result = _compose_and_send(acct, reply_addr, subject, full_body, body_html=full_body_html, in_reply_to=orig_msg_id, references=orig_msg_id, file_attachments=p.get("attachments"), inline_attachments=p.get("attachments_inline"))
+        quote_line = _quote_line(p.get("quote_line") or acct.get("quote_line"), _original_fields(orig, acct, to_addrs[0]))
+        full_body = f"{p['body']}\n\n{_quote_body(orig_body, quote_line)}"
+        full_body_html = _html_with_original(acct, p["body"], p.get("body_html"), quote_line, orig_body)
+        result = _compose_and_send(acct, ", ".join(to_addrs), subject, full_body, body_html=full_body_html, **_thread_headers(orig), file_attachments=p.get("attachments"), inline_attachments=p.get("attachments_inline"))
         if "error" in result:
             return f"Error: {result['error']}"
         return json.dumps(result, indent=2)
@@ -852,33 +1277,20 @@ async def _do_reply_all(p: Dict[str, Any]) -> str:
             raw = msg_data[0][1] if isinstance(msg_data[0], tuple) else msg_data[0]
             if not isinstance(raw, bytes):
                 return "Error: Unexpected response format."
-            orig = email.message_from_bytes(raw)
-        orig_from = _decode_header_value(orig.get("From"))
-        orig_to = _decode_header_value(orig.get("To"))
-        orig_cc_h = _decode_header_value(orig.get("Cc"))
+            orig = email.message_from_bytes(raw, _Mail)
         orig_subject = _decode_header_value(orig.get("Subject"))
-        orig_date = orig.get("Date", "")
         orig_body = _extract_body(orig)
-        orig_msg_id = orig.get("Message-ID", "")
-        reply_addr = _reply_address(orig)
-        if not reply_addr:
+        to_addrs = _reply_addresses(orig)
+        if not to_addrs:
             return "Error: Original email has no valid Reply-To or From address."
-        my_addrs = {acct["address"].lower(), _sender_address(acct).lower()}
-        cc_addrs = []
-        seen_cc: set = set()
-        for addr in _parse_address_list(orig_to, orig_cc_h):
-            normalized = addr.lower()
-            if normalized in my_addrs or normalized == reply_addr.lower() or normalized in seen_cc:
-                continue
-            seen_cc.add(normalized)
-            cc_addrs.append(addr)
+        own = {acct["address"].lower(), _sender_address(acct).lower()}
+        in_to = set(map(_address_key, to_addrs))
+        cc_addrs = [addr for addr in _header_addresses(orig, "To", "Cc") if addr.lower() not in own and _address_key(addr) not in in_to]
         subject = orig_subject if re.match(r'(?i)^Re:\s', orig_subject) else f"Re: {orig_subject}"
-        full_body = f"{p['body']}\n\n{_quote_body(orig_body, orig_from, orig_date)}"
-        full_body_html = None
-        if p.get("body_html"):
-            quoted_html = orig_body.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>")
-            full_body_html = f"{p['body_html']}<br><br><div style='border-left:2px solid #ccc;padding-left:10px;color:#555;'>On {orig_date}, {orig_from} wrote:<br>{quoted_html}</div>"
-        result = _compose_and_send(acct, reply_addr, subject, full_body, body_html=full_body_html, cc=", ".join(cc_addrs) if cc_addrs else None, in_reply_to=orig_msg_id, references=orig_msg_id, file_attachments=p.get("attachments"), inline_attachments=p.get("attachments_inline"))
+        quote_line = _quote_line(p.get("quote_line") or acct.get("quote_line"), _original_fields(orig, acct, to_addrs[0]))
+        full_body = f"{p['body']}\n\n{_quote_body(orig_body, quote_line)}"
+        full_body_html = _html_with_original(acct, p["body"], p.get("body_html"), quote_line, orig_body)
+        result = _compose_and_send(acct, ", ".join(to_addrs), subject, full_body, body_html=full_body_html, cc=", ".join(cc_addrs) if cc_addrs else None, **_thread_headers(orig), file_attachments=p.get("attachments"), inline_attachments=p.get("attachments_inline"))
         if "error" in result:
             return f"Error: {result['error']}"
         return json.dumps(result, indent=2)
@@ -899,27 +1311,22 @@ async def _do_forward(p: Dict[str, Any]) -> str:
             raw = msg_data[0][1] if isinstance(msg_data[0], tuple) else msg_data[0]
             if not isinstance(raw, bytes):
                 return "Error: Unexpected response format."
-            orig = email.message_from_bytes(raw)
-        orig_from = _decode_header_value(orig.get("From"))
-        orig_to = _decode_header_value(orig.get("To"))
+            orig = email.message_from_bytes(raw, _Mail)
         orig_subject = _decode_header_value(orig.get("Subject"))
-        orig_date = orig.get("Date", "")
         orig_body = _extract_body(orig)
         subject = orig_subject if re.match(r'(?i)^Fwd?:\s', orig_subject) else f"Fwd: {orig_subject}"
-        fwd_header = f"---------- Forwarded message ----------\nFrom: {orig_from}\nDate: {orig_date}\nSubject: {orig_subject}\nTo: {orig_to}\n\n"
-        body = p.get("body", "")
-        full_body = f"{body}\n\n{fwd_header}{orig_body}" if body else f"{fwd_header}{orig_body}"
-        full_body_html = None
-        if p.get("body_html"):
-            fwd_header_html = f"<b>---------- Forwarded message ----------</b><br>From: {orig_from}<br>Date: {orig_date}<br>Subject: {orig_subject}<br>To: {orig_to}<br><br>"
-            orig_body_html = orig_body.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>")
-            full_body_html = f"{p['body_html']}<br><br>{fwd_header_html}{orig_body_html}"
+        fwd_header = _forward_header(p.get("forward_header"), _original_fields(orig, acct))
+        body = p.get("body") or ""
+        full_body = f"{body}\n\n{fwd_header}\n\n{orig_body}" if body else f"{fwd_header}\n\n{orig_body}"
+        full_body_html = _html_with_original(acct, body, p.get("body_html"), fwd_header, orig_body)
         forwarded_parts = []
-        if p.get("include_attachments", True) and orig.is_multipart():
-            for part in orig.walk():
-                if _is_attachment_part(part):
-                    forwarded_parts.append(part)
-        result = _compose_and_send(acct, p["to"], subject, full_body, body_html=full_body_html, file_attachments=p.get("attachments"), inline_attachments=p.get("attachments_inline"), forwarded_parts=forwarded_parts)
+        if p.get("include_attachments", True):
+            for part, attached in _walk(orig):
+                if attached:
+                    # A text that is not marked as an attachment would show up in the mail itself.
+                    shows_up = part.get_content_maintype() == "text" and part.get_content_disposition() != "attachment"
+                    forwarded_parts.append(_as_file(part) if shows_up or part.get_content_type().startswith("message/") or part is orig else part)
+        result = _compose_and_send(acct, p["to"], subject, full_body, body_html=full_body_html, cc=p.get("cc"), bcc=p.get("bcc"), file_attachments=p.get("attachments"), inline_attachments=p.get("attachments_inline"), forwarded_parts=forwarded_parts)
         if "error" in result:
             return f"Error: {result['error']}"
         return json.dumps(result, indent=2)
@@ -964,13 +1371,13 @@ async def _do_save_attachment(account: Optional[str], uid: str, folder: str, att
             raw = msg_data[0][1] if isinstance(msg_data[0], tuple) else msg_data[0]
             if not isinstance(raw, bytes):
                 return "Error: Unexpected response format."
-            msg = email.message_from_bytes(raw)
-            for idx, part in enumerate(msg.walk()):
+            msg = email.message_from_bytes(raw, _Mail)
+            for idx, (part, attached) in enumerate(_walk(msg)):
                 if idx == attachment_index:
-                    if not _is_attachment_part(part):
+                    if not attached:
                         return f"Error: Part at index {idx} is not an attachment."
-                    filename = _decode_header_value(part.get_filename()) or "(unnamed)"
-                    payload = part.get_payload(decode=True) or b""
+                    filename = _part_filename(part) or "(unnamed)"
+                    payload = _attachment_bytes(part)
                     save_dir = os.path.dirname(save_path)
                     if save_dir and not os.path.isdir(save_dir):
                         os.makedirs(save_dir, exist_ok=True)
@@ -994,13 +1401,13 @@ async def _do_get_attachment(account: Optional[str], uid: str, folder: str, atta
             raw = msg_data[0][1] if isinstance(msg_data[0], tuple) else msg_data[0]
             if not isinstance(raw, bytes):
                 return "Error: Unexpected response format."
-            msg = email.message_from_bytes(raw)
-            for idx, part in enumerate(msg.walk()):
+            msg = email.message_from_bytes(raw, _Mail)
+            for idx, (part, attached) in enumerate(_walk(msg)):
                 if idx == attachment_index:
-                    if not _is_attachment_part(part):
+                    if not attached:
                         return f"Error: Part at index {idx} is not an attachment."
-                    filename = _decode_header_value(part.get_filename()) or "(unnamed)"
-                    payload = part.get_payload(decode=True) or b""
+                    filename = _part_filename(part) or "(unnamed)"
+                    payload = _attachment_bytes(part)
                     return json.dumps({"filename": filename, "content_type": part.get_content_type(), "size_bytes": len(payload), "content_base64": base64.b64encode(payload).decode("ascii")}, indent=2)
             return f"Error: No part found at index {attachment_index}."
     except Exception as e:
@@ -1018,7 +1425,7 @@ async def _do_prepare_attachments(attachments: str) -> str:
 
 @mcp.tool(name="email")
 async def email_dispatcher(action: str, params: Optional[Dict[str, Any]] = None) -> str:
-    """Email client (IMAP/SMTP). Call with just action to discover its parameters. Actions: validate_config, list_accounts, list_folders, list_emails, search, read, send, reply, reply_all, forward, move, mark, save_attachment, get_attachment, prepare_attachments."""
+    """Email client (IMAP/SMTP). Call with just action to discover its parameters. With reply and reply_all, pass quote_line in the language of the mail. Actions: validate_config, list_accounts, list_folders, list_emails, search, read, send, reply, reply_all, forward, move, mark, save_attachment, get_attachment, prepare_attachments."""
     if params is None:
         if action not in ACTION_SCHEMAS:
             return json.dumps({"error": f"Unknown action '{action}'", "available_actions": list(ACTION_SCHEMAS.keys())})
